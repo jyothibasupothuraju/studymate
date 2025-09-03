@@ -1,0 +1,212 @@
+# app.py
+import streamlit as st
+import sqlite3
+import pytesseract
+from PIL import Image
+import fitz  # PyMuPDF
+from openai import OpenAI
+import config  
+
+# =========================
+# OpenAI Client
+# =========================
+client = OpenAI(api_key=config.OPENAI_API_KEY)
+
+# =========================
+# Database Setup
+# =========================
+conn = sqlite3.connect("studymate.db", check_same_thread=False)
+c = conn.cursor()
+c.execute("CREATE TABLE IF NOT EXISTS notes (user TEXT, note TEXT)")
+c.execute("CREATE TABLE IF NOT EXISTS leaderboard (user TEXT, xp INTEGER)")
+conn.commit()
+
+# =========================
+# Helper Functions
+# =========================
+def ask_openai(prompt):
+    """Ask GPT using OpenAI SDK."""
+    try:
+        response = client.chat.completions.create(
+            model="gpt-4o-mini",
+            messages=[{"role": "user", "content": prompt}]
+        )
+        return response.choices[0].message.content.strip()
+    except Exception as e:
+        return f"⚠ Error: {e}"
+
+def ocr_image(img_file):
+    try:
+        img = Image.open(img_file)
+        return pytesseract.image_to_string(img)
+    except Exception as e:
+        return f"⚠ OCR Error: {e}"
+
+def extract_text_from_pdf(pdf_file):
+    try:
+        pdf_doc = fitz.open(stream=pdf_file.read(), filetype="pdf")
+        text = ""
+        for page in pdf_doc:
+            text += page.get_text()
+        return text
+    except Exception as e:
+        return f"⚠ PDF Error: {e}"
+
+def add_xp(user, xp):
+    c.execute("SELECT xp FROM leaderboard WHERE user=?", (user,))
+    row = c.fetchone()
+    if row:
+        c.execute("UPDATE leaderboard SET xp=? WHERE user=?", (row[0]+xp, user))
+    else:
+        c.execute("INSERT INTO leaderboard VALUES (?, ?)", (user, xp))
+    conn.commit()
+
+# =========================
+# Streamlit UI
+# =========================
+st.set_page_config(page_title="📚 Learnify — AI Learning Buddy", layout="wide", page_icon="📖")
+
+# =========================
+# Custom CSS for stickers, cards, fun UI
+# =========================
+st.markdown("""
+    <style>
+        body { background-color: #121212; color: #f0f0f0; font-family: 'Segoe UI', sans-serif; }
+        .stApp { background-color: #121212; }
+        .stButton>button { border-radius: 12px; background-color: #ff6f61; color: white; padding: 8px 16px; font-weight: bold; transition: 0.3s; }
+        .stButton>button:hover { background-color: #ff3b2f; }
+        .card { background-color: #1e1e1e; padding: 20px; border-radius: 15px; margin: 10px 0; box-shadow: 0 4px 10px rgba(255,255,255,0.05); }
+        textarea, input { background-color: #2c2c2c; color: #f0f0f0; border-radius: 10px; padding: 8px; }
+        h1, h2, h3, h4 { color: #ffb347; }
+        .stSidebar { background-color: #0d0d0d; color: #f0f0f0; }
+        .stFileUploader>div { background-color: #2c2c2c; border-radius: 12px; padding: 8px; }
+        .stTextInput>div>input { background-color: #2c2c2c; color: #f0f0f0; border-radius: 10px; padding: 6px; }
+        .emoji { font-size: 28px; margin-right: 10px; }
+        .stMarkdown h3 { color: #f1c40f; }
+    </style>
+""", unsafe_allow_html=True)
+
+# =========================
+# App Title with fun stickers
+# =========================
+st.markdown("""
+    <div style='text-align:center;'>
+        <h1>📚 Learnify — Your AI Learning Buddy 🤖✨</h1>
+        <p style='font-size:18px; color:#ffb347;'>Learn smarter, not harder! 🚀💡</p>
+    </div>
+""", unsafe_allow_html=True)
+
+# =========================
+# Sidebar Navigation
+# =========================
+menu = ["📄 PDF Q&A", "📸 Photo Q&A", "💬 Chat", "📝 Flashcards", "📔 Notes", "🏆 Leaderboard", "📅 Study Planner", "⚙ Settings"]
+section = st.sidebar.radio("📌 Navigate", menu)
+
+# =========================
+# PDF Q&A
+# =========================
+if section == "📄 PDF Q&A":
+    st.header("📄 Upload PDF")
+    pdf_file = st.file_uploader("Choose your PDF file", type=["pdf"])
+    if pdf_file:
+        text = extract_text_from_pdf(pdf_file)
+        st.markdown(f'<div class="card"><h3>Extracted Content 📖</h3>{text[:1500]}...</div>', unsafe_allow_html=True)
+
+        q = st.text_input("Ask a question about this PDF 🤔")
+        if q:
+            answer = ask_openai(f"Answer this based on the following text:\n{text}\n\nQ: {q}")
+            st.markdown(f'<div class="card">💡 {answer}</div>', unsafe_allow_html=True)
+            add_xp("You", 10)
+
+        if st.button("✨ Generate Flashcards"):
+            flashcards = ask_openai(f"Create 5 flashcards with Q&A from:\n{text}")
+            st.markdown(f'<div class="card">🃏 {flashcards}</div>', unsafe_allow_html=True)
+            add_xp("You", 20)
+
+# =========================
+# Photo Q&A
+# =========================
+elif section == "📸 Photo Q&A":
+    st.header("📸 Capture or Upload Image")
+    camera_img = st.camera_input("📷 Capture an image")
+    img_file = st.file_uploader("Upload an image", type=["png", "jpg", "jpeg"])
+
+    if camera_img or img_file:
+        image_source = camera_img if camera_img else img_file
+        extracted_text = ocr_image(image_source)
+        st.markdown(f'<div class="card"><h3>Extracted Text ✨</h3>{extracted_text}</div>', unsafe_allow_html=True)
+
+        q = st.text_input("Ask a question about this image text 🤔")
+        if q:
+            answer = ask_openai(f"Answer this question based on text:\n{extracted_text}\n\nQ: {q}")
+            st.markdown(f'<div class="card">💡 {answer}</div>', unsafe_allow_html=True)
+            add_xp("You", 10)
+
+# =========================
+# Chat
+# =========================
+elif section == "💬 Chat":
+    st.header("💬 Chat with AI")
+    user_input = st.text_input("Type your message ✍")
+    if user_input:
+        reply = ask_openai(user_input)
+        st.markdown(f'<div class="card">🤖 {reply}</div>', unsafe_allow_html=True)
+        add_xp("You", 5)
+
+# =========================
+# Flashcards
+# =========================
+elif section == "📝 Flashcards":
+    st.header("📝 Generate Flashcards from Text")
+    raw_text = st.text_area("Paste your study material here 📋")
+    if st.button("Generate Flashcards 🃏"):
+        flashcards = ask_openai(f"Create 5 flashcards with Q&A from:\n{raw_text}")
+        st.markdown(f'<div class="card">🃏 {flashcards}</div>', unsafe_allow_html=True)
+        add_xp("You", 20)
+
+# =========================
+# Notes
+# =========================
+elif section == "📔 Notes":
+    st.header("📔 Save Your Notes ✏")
+    note = st.text_area("Write a note 📝")
+    if st.button("Save Note 💾"):
+        c.execute("INSERT INTO notes VALUES (?, ?)", ("You", note))
+        conn.commit()
+        st.success("✅ Note saved!")
+        add_xp("You", 5)
+
+    st.subheader("📖 Your Notes")
+    c.execute("SELECT note FROM notes WHERE user=?", ("You",))
+    for row in c.fetchall():
+        st.markdown(f'<div class="card">📌 {row[0]}</div>', unsafe_allow_html=True)
+
+# =========================
+# Leaderboard
+# =========================
+elif section == "🏆 Leaderboard":
+    st.header("🏆 Leaderboard 🌟")
+    c.execute("SELECT * FROM leaderboard ORDER BY xp DESC LIMIT 10")
+    rows = c.fetchall()
+    for rank, (user, xp) in enumerate(rows, start=1):
+        st.markdown(f'<div class="card">🥇#{rank} {user} — {xp} XP</div>', unsafe_allow_html=True)
+
+# =========================
+# Study Planner
+# =========================
+elif section == "📅 Study Planner":
+    st.header("📅 AI Study Planner 🗓")
+    subject = st.text_input("Enter your subject 📚")
+    if st.button("Generate Plan 📝"):
+        plan = ask_openai(f"Create a 7-day study plan for {subject}")
+        st.markdown(f'<div class="card">📖 {plan}</div>', unsafe_allow_html=True)
+        add_xp("You", 15)
+
+# =========================
+# Settings
+# =========================
+elif section == "⚙ Settings":
+    st.header("⚙ Settings ⚡")
+    theme = st.selectbox("Theme", ["Dark"])
+    st.info("Theme is Dark Mode ✅")
+    st.text(f"API key is loaded securely from config.py ✅")
