@@ -6,6 +6,9 @@ from PIL import Image
 import fitz  # PyMuPDF
 from openai import OpenAI
 import config  
+import io
+import csv
+from datetime import datetime
 
 # =========================
 # OpenAI Client
@@ -19,6 +22,34 @@ conn = sqlite3.connect("studymate.db", check_same_thread=False)
 c = conn.cursor()
 c.execute("CREATE TABLE IF NOT EXISTS notes (user TEXT, note TEXT)")
 c.execute("CREATE TABLE IF NOT EXISTS leaderboard (user TEXT, xp INTEGER)")
+# User profile and internships for recommender
+c.execute(
+    """
+    CREATE TABLE IF NOT EXISTS user_profile (
+        user TEXT PRIMARY KEY,
+        skills TEXT,
+        interests TEXT,
+        location TEXT,
+        availability TEXT,
+        experience_level TEXT
+    )
+    """
+)
+c.execute(
+    """
+    CREATE TABLE IF NOT EXISTS internships (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        title TEXT,
+        company TEXT,
+        location TEXT,
+        skills TEXT,
+        description TEXT,
+        stipend TEXT,
+        deadline TEXT,
+        domain TEXT
+    )
+    """
+)
 conn.commit()
 
 # =========================
@@ -62,6 +93,137 @@ def add_xp(user, xp):
     conn.commit()
 
 # =========================
+# Recommender Helpers
+# =========================
+def _split_list(text):
+    if not text:
+        return []
+    return [t.strip().lower() for t in text.split(',') if t.strip()]
+
+def _jaccard(a, b):
+    sa, sb = set(_split_list(a)), set(_split_list(b))
+    if not sa and not sb:
+        return 0.0
+    inter = len(sa & sb)
+    union = len(sa | sb)
+    return (inter / union) if union else 0.0
+
+def save_user_profile(user, skills, interests, location, availability, experience_level):
+    c.execute("SELECT user FROM user_profile WHERE user=?", (user,))
+    if c.fetchone():
+        c.execute(
+            "UPDATE user_profile SET skills=?, interests=?, location=?, availability=?, experience_level=? WHERE user=?",
+            (skills, interests, location, availability, experience_level, user),
+        )
+    else:
+        c.execute(
+            "INSERT INTO user_profile(user, skills, interests, location, availability, experience_level) VALUES (?, ?, ?, ?, ?, ?)",
+            (user, skills, interests, location, availability, experience_level),
+        )
+    conn.commit()
+
+def get_user_profile(user):
+    c.execute("SELECT skills, interests, location, availability, experience_level FROM user_profile WHERE user=?", (user,))
+    row = c.fetchone()
+    if not row:
+        return None
+    return {
+        "skills": row[0] or "",
+        "interests": row[1] or "",
+        "location": row[2] or "",
+        "availability": row[3] or "",
+        "experience_level": row[4] or "",
+    }
+
+def add_internship(title, company, location, skills, description, stipend, deadline, domain):
+    c.execute(
+        "INSERT INTO internships(title, company, location, skills, description, stipend, deadline, domain) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        (title, company, location, skills, description, stipend, deadline, domain),
+    )
+    conn.commit()
+
+def list_internships():
+    c.execute("SELECT id, title, company, location, skills, description, stipend, deadline, domain FROM internships ORDER BY id DESC")
+    rows = c.fetchall()
+    return [
+        {
+            "id": r[0],
+            "title": r[1] or "",
+            "company": r[2] or "",
+            "location": r[3] or "",
+            "skills": r[4] or "",
+            "description": r[5] or "",
+            "stipend": r[6] or "",
+            "deadline": r[7] or "",
+            "domain": r[8] or "",
+        }
+        for r in rows
+    ]
+
+def seed_sample_internships_if_empty():
+    c.execute("SELECT COUNT(*) FROM internships")
+    num = c.fetchone()[0]
+    if num and num > 0:
+        return
+    add_internship(
+        "Product Management Intern",
+        "TechNova",
+        "Remote",
+        "product sense, roadmap, stakeholder management, sql, analytics, user research",
+        "Work with senior PMs to define MVPs, analyze metrics, and run user interviews.",
+        "$1000/mo",
+        "2025-12-31",
+        "Product Management",
+    )
+    add_internship(
+        "Associate PM Intern",
+        "CloudWorks",
+        "Bengaluru, India",
+        "requirements, jira, agile, communication, prioritization, sql",
+        "Assist in backlog grooming, write PRDs, coordinate with design and engineering.",
+        "$800/mo",
+        "2025-11-15",
+        "Product Management",
+    )
+    add_internship(
+        "Program/Project Management Intern",
+        "DataMinds",
+        "London, UK",
+        "project planning, confluence, risk management, reporting, stakeholder comms",
+        "Plan sprints, manage risk logs, and drive execution across teams.",
+        "£900/mo",
+        "2025-10-30",
+        "Project Management",
+    )
+
+def compute_pm_relevance_score(profile, internship):
+    profile_skills = profile.get("skills", "")
+    profile_interests = profile.get("interests", "")
+    preferred_location = (profile.get("location", "") or "").strip().lower()
+
+    role_text = f"{internship.get('title','')} {internship.get('description','')} {internship.get('domain','')}".lower()
+    location_text = (internship.get("location", "") or "").strip().lower()
+
+    pm_keywords = {"product", "pm", "product manager", "product management", "program", "project"}
+    role_score = 1.0 if any(k in role_text for k in pm_keywords) else 0.0
+    skill_score = _jaccard(profile_skills, internship.get("skills", ""))
+    interest_score = _jaccard(profile_interests, internship.get("skills", ""))
+    location_score = 1.0 if (not preferred_location) or (preferred_location in location_text) or ("remote" in location_text) else 0.0
+
+    final_score = 0.55 * skill_score + 0.15 * interest_score + 0.15 * role_score + 0.15 * location_score
+    return round(final_score, 4)
+
+def explain_match_with_gpt(profile, internship):
+    prompt = (
+        "You are a helpful career assistant. Given a student profile and an internship, "
+        "explain in 2-3 concise bullet points why this internship fits a Product/Project Management pathway. "
+        "Be specific about skills overlap and PM relevance. Keep it under 80 words.\n\n"
+        f"Profile: {profile}\n\n"
+        f"Internship: {internship}"
+    )
+    return ask_openai(prompt)
+
+# =========================
 # Streamlit UI
 # =========================
 st.set_page_config(page_title="📚 Learnify — AI Learning Buddy", layout="wide", page_icon="📖")
@@ -99,7 +261,17 @@ st.markdown("""
 # =========================
 # Sidebar Navigation
 # =========================
-menu = ["📄 PDF Q&A", "📸 Photo Q&A", "💬 Chat", "📝 Flashcards", "📔 Notes", "🏆 Leaderboard", "📅 Study Planner", "⚙ Settings"]
+menu = [
+    "📄 PDF Q&A",
+    "📸 Photo Q&A",
+    "💬 Chat",
+    "📝 Flashcards",
+    "📔 Notes",
+    "🏆 Leaderboard",
+    "📅 Study Planner",
+    "🎯 Internship Recommender",
+    "⚙ Settings",
+]
 section = st.sidebar.radio("📌 Navigate", menu)
 
 # =========================
@@ -205,6 +377,109 @@ elif section == "📅 Study Planner":
 # =========================
 # Settings
 # =========================
+elif section == "🎯 Internship Recommender":
+    st.header("🎯 PM Internship Recommender")
+    seed_sample_internships_if_empty()
+
+    profile = get_user_profile("You") or {}
+
+    st.subheader("Your Profile")
+    with st.form("profile_form"):
+        col1, col2 = st.columns(2)
+        with col1:
+            skills = st.text_input("Skills (comma-separated)", value=profile.get("skills", "product sense, analytics, sql"))
+            interests = st.text_input("Interests (comma-separated)", value=profile.get("interests", "product, ai, fintech"))
+        with col2:
+            location = st.text_input("Preferred Location", value=profile.get("location", "Remote"))
+            availability = st.text_input("Availability (e.g., Summer 2025)", value=profile.get("availability", "Summer 2025"))
+        experience_level = st.selectbox("Experience Level", ["Beginner", "Intermediate", "Advanced"], index=["Beginner", "Intermediate", "Advanced"].index(profile.get("experience_level", "Beginner")))
+        submitted = st.form_submit_button("Save Profile")
+    if submitted:
+        save_user_profile("You", skills, interests, location, availability, experience_level)
+        st.success("✅ Profile saved")
+        add_xp("You", 5)
+
+    st.subheader("Internship Catalog")
+    with st.expander("Add Internship"):
+        with st.form("internship_form"):
+            title = st.text_input("Title", value="Product Management Intern")
+            company = st.text_input("Company", value="Acme Corp")
+            loc = st.text_input("Location", value="Remote")
+            sk = st.text_input("Skills (comma-separated)", value="product sense, agile, jira, communication")
+            desc = st.text_area("Description", value="Support PMs with PRDs, backlog, and user research.")
+            stipend = st.text_input("Stipend", value="$800/mo")
+            deadline = st.text_input("Application Deadline (YYYY-MM-DD)", value=datetime.now().strftime("%Y-%m-%d"))
+            domain = st.selectbox("Domain", ["Product Management", "Project Management", "Program Management"], index=0)
+            ok = st.form_submit_button("Add Internship")
+        if ok:
+            add_internship(title, company, loc, sk, desc, stipend, deadline, domain)
+            st.success("✅ Internship added")
+
+    with st.expander("Bulk Import via CSV"):
+        st.markdown("Upload CSV with columns: title,company,location,skills,description,stipend,deadline,domain")
+        csv_file = st.file_uploader("Upload CSV", type=["csv"], key="csv_upload")
+        if csv_file is not None:
+            try:
+                text_data = io.StringIO(csv_file.getvalue().decode("utf-8"))
+                reader = csv.DictReader(text_data)
+                added = 0
+                for row in reader:
+                    add_internship(
+                        row.get("title", ""),
+                        row.get("company", ""),
+                        row.get("location", ""),
+                        row.get("skills", ""),
+                        row.get("description", ""),
+                        row.get("stipend", ""),
+                        row.get("deadline", ""),
+                        row.get("domain", ""),
+                    )
+                    added += 1
+                st.success(f"✅ Imported {added} internships")
+                add_xp("You", min(20, added))
+            except Exception as e:
+                st.error(f"⚠ CSV Import Error: {e}")
+
+    all_internships = list_internships()
+    if not all_internships:
+        st.info("No internships yet. Add some above or import via CSV.")
+
+    st.subheader("Get Recommendations")
+    num_results = st.slider("Number of results", min_value=3, max_value=20, value=5)
+    use_ai_explanations = st.checkbox("Generate AI explanations", value=True)
+    if st.button("Recommend 🎯"):
+        profile_now = get_user_profile("You") or {
+            "skills": skills,
+            "interests": interests,
+            "location": location,
+            "availability": availability,
+            "experience_level": experience_level,
+        }
+        if not all_internships:
+            st.warning("Please add internships first.")
+        else:
+            scored = []
+            for it in all_internships:
+                score = compute_pm_relevance_score(profile_now, it)
+                scored.append((score, it))
+            scored.sort(key=lambda x: x[0], reverse=True)
+            topk = scored[:num_results]
+            for rank, (score, it) in enumerate(topk, start=1):
+                with st.container():
+                    st.markdown(
+                        f"<div class='card'><h3>#{rank} {it['title']} — {it['company']}</h3>"
+                        f"<p><b>Domain:</b> {it['domain']} &nbsp; | &nbsp; <b>Location:</b> {it['location']} &nbsp; | &nbsp; <b>Score:</b> {score:.2f}</p>"
+                        f"<p><b>Skills:</b> {it['skills']}</p>"
+                        f"<p>{it['description']}</p>"
+                        f"<p><b>Stipend:</b> {it['stipend']} &nbsp; | &nbsp; <b>Deadline:</b> {it['deadline']}</p></div>",
+                        unsafe_allow_html=True,
+                    )
+                    if use_ai_explanations:
+                        with st.spinner("Generating explanation…"):
+                            why = explain_match_with_gpt(profile_now, it)
+                            st.markdown(f"<div class='card'>💡 {why}</div>", unsafe_allow_html=True)
+            add_xp("You", 15)
+
 elif section == "⚙ Settings":
     st.header("⚙ Settings ⚡")
     theme = st.selectbox("Theme", ["Dark"])
